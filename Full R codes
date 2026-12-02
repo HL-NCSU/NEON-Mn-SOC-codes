@@ -1,0 +1,677 @@
+
+
+# 1.load packages
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(ggplot2)
+library(cowplot)
+library(sf)
+library(maps)
+library(ragg)
+
+# 2.load data
+load("neon_analysis_objects.RData")
+# data verification
+stopifnot(
+  all(c("merged","analysis_df","model_df","model_df_2","model_df_ox",
+        "site_cors_10","site_explore","sub_complete") %in% ls()),
+  nrow(sub_complete) == 1723,
+  nrow(model_df_2) == 1639,
+  nrow(model_df_ox) == 2831
+)
+
+# 3.data preparation, including unit conversion for Fe and Al from % to mk/kg
+# sub_complete（Table 1）
+sub_complete <- sub_complete %>%
+  mutate(
+    feOxalate_mgkg = feOxalate * 10000,
+    alOxalate_mgkg = alOxalate * 10000,
+    log_mnKcl = log10(mnKcl + 1),
+    log_mnOx  = log10(mnOxalate + 1),
+    log_feOx  = log10(feOxalate_mgkg + 1),
+    log_alOx  = log10(alOxalate_mgkg + 1),
+    log_estOC = log10(estimatedOC + 1)
+  )
+
+# model_df_2（Figure 2,3, Table 2）
+model_df_2 <- model_df_2 %>%
+  mutate(
+    feOxalate_mgkg = feOxalate * 10000,
+    alOxalate_mgkg = alOxalate * 10000,
+    log_feOx = log10(feOxalate_mgkg + 1),
+    log_alOx = log10(alOxalate_mgkg + 1),
+    log_estOC = log10(estimatedOC + 1)
+  )
+
+# model_df_ox（Figure MnOx）
+model_df_ox <- model_df_ox %>%
+  mutate(
+    log_mnOx = log10(mnOxalate + 1),
+    log_estOC = log10(estimatedOC + 1)
+  )
+
+# horizon color 
+horizon_colors <- c(
+  "O" = "#1b9e77", "A" = "#d95f02", "E" = "#66a61e",
+  "B" = "#7570b3", "C" = "#e7298a"
+)
+horizon_colors_all <- c(horizon_colors, "Other" = "gray80")
+
+# 4.table correlation
+# Table 1：Pearson r（pooled，n = 1,723）
+table1_vars <- c("estimatedOC", "mnOxalate", "mnKcl",
+                 "feOxalate_mgkg", "alOxalate_mgkg", "phH2o")
+
+cor_table1 <- sub_complete %>%
+  select(all_of(table1_vars)) %>%
+  cor(use = "pairwise.complete.obs")
+
+print(round(cor_table1, 3))
+
+# p values
+cor_pval <- function(x, y) {
+  keep <- !is.na(x) & !is.na(y)
+  if (sum(keep) < 3) return(NA)
+  cor.test(x[keep], y[keep])$p.value
+}
+
+p_matrix <- outer(table1_vars, table1_vars, Vectorize(function(x, y) {
+  cor_pval(sub_complete[[x]], sub_complete[[y]])
+}))
+dimnames(p_matrix) <- list(table1_vars, table1_vars)
+print(round(p_matrix, 4))
+
+# 5.Table 2_r_horizon level (n=1639)
+table2 <- model_df_2 %>%
+  group_by(horizon_group) %>%
+  summarise(
+    n       = n(),
+    r_mnKcl = cor(log_estOC, log_mnKcl, use = "complete.obs"),
+    r_mnOx  = cor(log_estOC, log_mnOx,  use = "complete.obs"),
+    r_feOx  = cor(log_estOC, log_feOx,  use = "complete.obs"),
+    r_alOx  = cor(log_estOC, log_alOx,  use = "complete.obs"),
+    .groups = "drop"
+  ) %>%
+  mutate(horizon_group = factor(horizon_group,
+                                levels = c("O","A","E","B","C"))) %>%
+  arrange(horizon_group)
+
+print(table2)
+
+# 6.Figure 1 site maps
+site_coords <- distributed$spc_perplot %>%
+  select(siteID, decimalLatitude, decimalLongitude) %>%
+  distinct(siteID, .keep_all = TRUE)
+
+used_sites <- unique(analysis_df$siteID)
+site_n <- analysis_df %>% count(siteID)
+
+site_coords <- site_coords %>%
+  filter(siteID %in% used_sites) %>%
+  left_join(site_n, by = "siteID")
+
+sites_sf <- st_as_sf(site_coords,
+                     coords = c("decimalLongitude","decimalLatitude"),
+                     crs = 4326)
+
+us_states <- map_data("state")
+world_map <- map_data("world")
+
+make_map <- function(xlim, ylim, title = NULL, base_map = us_states,
+                     show_legend = FALSE, bottom_margin = 0, top_margin = 0) {
+  ggplot() +
+    geom_polygon(data = base_map,
+                 aes(x = long, y = lat, group = group),
+                 fill = "#f5f5f5", color = "#b0b0b0", linewidth = 0.2) +
+    geom_sf(data = sites_sf, aes(size = n, fill = n),
+            shape = 21, color = "white", stroke = 0.3,
+            alpha = 0.9, inherit.aes = FALSE) +
+    scale_fill_gradientn(
+      colors = c("#fca636","#e16462","#b12a90","#6a00a8","#0d0887"),
+      name = "n samples",
+      guide = if (show_legend) "colourbar" else "none") +
+    scale_size_continuous(range = c(2, 7), guide = "none") +
+    coord_sf(xlim = xlim, ylim = ylim, expand = FALSE) +
+    labs(title = title) +
+    theme_void(base_size = 11) +
+    theme(
+      plot.title = element_text(face = "bold", size = 11, hjust = 0.5),
+      legend.position = if (show_legend) "right" else "none",
+      plot.margin = margin(top_margin, 5, bottom_margin, 5))
+}
+
+p_main   <- make_map(c(-125,-66), c(24,50),
+                     base_map = us_states, show_legend = TRUE)
+p_alaska <- make_map(c(-170,-130), c(55,72), "Alaska",
+                     base_map = world_map, top_margin = 0)
+p_hawaii <- make_map(c(-161,-154), c(18,23), "Hawaii",
+                     base_map = world_map, top_margin = 0)
+p_pr     <- make_map(c(-68,-65),   c(17,19), "Puerto Rico",
+                     base_map = world_map, top_margin = 0)
+
+inset_row <- plot_grid(p_alaska, p_hawaii, p_pr,
+                       nrow = 1, rel_widths = c(1.4, 1, 1))
+
+final_fig1 <- plot_grid(p_main, inset_row, ncol = 1, rel_heights = c(3,1))
+
+final_fig1_caption <- ggdraw(final_fig1) +
+  draw_label(
+    paste0("Insets show Alaska, Hawaii, and Puerto Rico at enlarged scales; ",
+           "they are not proportional to the main map."),
+    x = 0.5, y = 0.01, hjust = 0.5, vjust = 0, size = 9, color = "gray40") +
+  theme(plot.margin = margin(5, 5, 25, 5))
+
+agg_png("Desktop/R plots/Fig1_NEON_sites_map.png",
+        width = 10, height = 8, units = "in", res = 300)
+print(final_fig1_caption)
+dev.off()
+
+# 7.Figure 2: correlation between SOC and FeOx, MnOx, AlOx, and soil pH
+# Figure 2a: FeOx-SOC
+r_fe <- cor(sub_complete$estimatedOC, sub_complete$feOxalate_mgkg,
+            use = "complete.obs")
+fit_fe <- lm(feOxalate_mgkg ~ estimatedOC, data = sub_complete)
+eq_fe <- sprintf("y = %.2fx + %.1f, r = %.3f",
+                 coef(fit_fe)[2], coef(fit_fe)[1], r_fe)
+
+p2a <- ggplot(sub_complete, aes(x = estimatedOC, y = feOxalate_mgkg)) +
+  geom_point(aes(color = horizon_group), alpha = 0.2, size = 0.7) +
+  geom_smooth(method = "lm", se = TRUE, color = "black",
+              fill = "gray60", linewidth = 1.2, alpha = 0.2) +
+  ggtitle("a")+
+  annotate("text", x = Inf, y = Inf, label = eq_fe,
+           hjust = 1.1, vjust = 1.5, size = 4) +
+  scale_color_manual(values = horizon_colors_all, name = "Horizon") +
+  labs(x = expression("Estimated SOC (g kg"^-1*")"),
+       y = expression("Oxalate-extractable Fe (mg kg"^-1*")")) +
+  theme_classic(base_size = 13) +
+  theme(plot.title = element_text(face = "bold", size = 14),
+        plot.subtitle = element_text(color = "gray40", size = 11),
+        axis.title = element_text(face = "bold"))
+
+agg_png("Desktop/R plots/Fig2a_SOC_Fe_raw_overall.png",
+        width = 8, height = 6, units = "in", res = 300)
+print(p2a)
+dev.off()
+
+
+# Figure 2b: MnOx-SOC
+r_mnox <- cor(sub_complete$estimatedOC, sub_complete$mnOxalate,
+              use = "complete.obs")
+fit_mnox <- lm(mnOxalate ~ estimatedOC, data = sub_complete)
+eq_mnox <- sprintf("y = %.2fx + %.1f, r = %.3f",
+                   coef(fit_mnox)[2], coef(fit_mnox)[1], r_mnox)
+
+p2b <- ggplot(sub_complete, aes(x = estimatedOC, y = mnOxalate)) +
+  geom_point(aes(color = horizon_group), alpha = 0.2, size = 0.7) +
+  geom_smooth(method = "lm", se = TRUE, color = "black",
+              fill = "gray60", linewidth = 1.2, alpha = 0.2) +
+  annotate("text", x = Inf, y = Inf, label = eq_mnox,
+           hjust = 1.1, vjust = 1.5, size = 4) +
+  scale_color_manual(values = horizon_colors_all, name = "Horizon") +
+  labs(x = expression("Estimated SOC (g kg"^-1*")"),
+       y = expression("Oxalate-extractable Mn (mg kg"^-1*")")) +
+  ggtitle("b")+
+  theme_classic(base_size = 13) +
+  theme(plot.title = element_text(face = "bold", size = 14),
+        plot.subtitle = element_text(color = "gray40", size = 11),
+        axis.title = element_text(face = "bold"))
+
+agg_png("Desktop/R plots/Fig2b_SOC_MnOx_raw_overall.png",
+        width = 8, height = 6, units = "in", res = 300)
+print(p2b)
+dev.off()
+
+
+# Figure 2c: AlOx-SOC
+r_al <- cor(sub_complete$estimatedOC, sub_complete$alOxalate_mgkg,
+            use = "complete.obs")
+fit_al <- lm(alOxalate_mgkg ~ estimatedOC, data = sub_complete)
+eq_al <- sprintf("y = %.2fx + %.1f, r = %.3f",
+                 coef(fit_al)[2], coef(fit_al)[1], r_al)
+
+p2c <- ggplot(sub_complete, aes(x = estimatedOC, y = alOxalate_mgkg)) +
+  geom_point(aes(color = horizon_group), alpha = 0.2, size = 0.7) +
+  geom_smooth(method = "lm", se = TRUE, color = "black",
+              fill = "gray60", linewidth = 1.2, alpha = 0.2) +
+  annotate("text", x = Inf, y = Inf, label = eq_al,
+           hjust = 1.1, vjust = 1.5, size = 4) +
+  ggtitle("c")+
+  scale_color_manual(values = horizon_colors_all, name = "Horizon") +
+  labs(x = expression("Estimated SOC (g kg"^-1*")"),
+       y = expression("Oxalate-extractable Al (mg kg"^-1*")")) +
+  theme_classic(base_size = 13) +
+  theme(plot.title = element_text(face = "bold", size = 14),
+        plot.subtitle = element_text(color = "gray40", size = 11),
+        axis.title = element_text(face = "bold"))
+
+agg_png("Desktop/R plots/Fig2c_SOC_AlOx_raw_overall.png",
+        width = 8, height = 6, units = "in", res = 300)
+print(p2c)
+dev.off()
+
+
+# Figure 2d: pH-SOC
+r_ph <- cor(sub_complete$estimatedOC, sub_complete$phH2o,
+            use = "complete.obs")
+fit_ph <- lm(estimatedOC ~ phH2o, data = sub_complete)
+eq_ph <- sprintf("y = %.2fx + %.1f, r = %.3f",
+                 coef(fit_ph)[2], coef(fit_ph)[1], r_ph)
+
+p2d <- ggplot(sub_complete, aes(x = phH2o, y = estimatedOC)) +
+  geom_point(aes(color = horizon_group), alpha = 0.2, size = 0.7) +
+  geom_smooth(method = "lm", se = TRUE, color = "black",
+              fill = "gray60", linewidth = 1.2, alpha = 0.2) +
+  annotate("text", x = Inf, y = Inf, label = eq_ph,
+           hjust = 1.1, vjust = 1.5, size = 4) +
+  scale_color_manual(values = horizon_colors_all, name = "Horizon") +
+  labs(x = "Soil pH (water)",
+       y = expression("Estimated SOC (g kg"^-1*")")) +
+  ggtitle("d")+
+  theme_classic(base_size = 13) +
+  theme(plot.title = element_text(face = "bold", size = 14),
+        plot.subtitle = element_text(color = "gray40", size = 11),
+        axis.title = element_text(face = "bold"))
+
+agg_png("Desktop/R plots/Fig2d_pH_SOC_raw_overall.png",
+        width = 8, height = 6, units = "in", res = 300)
+print(p2d)
+dev.off()
+
+#merge
+fig2 <- plot_grid(p2a, p2b, p2c, p2d,
+                  ncol = 2, nrow = 2,
+                  label_size = 14, label_fontface = "bold",
+                  align = "hv")
+
+agg_png("Desktop/R plots/Fig2_merged.png",
+        width = 12, height = 8, units = "in", res = 300)
+print(fig2)
+dev.off()
+
+
+
+# 8. Figure 3: SOC-FeOx and AlOx at horizon level
+# Figure 3a: FeOx-SOC
+p3a <- ggplot(model_df_2, aes(x = log_feOx, y = log_estOC)) +
+  geom_point(aes(color = horizon_group), alpha = 0.25, size = 0.8) +
+  geom_smooth(aes(color = horizon_group, fill = horizon_group),
+              method = "lm", se = TRUE, linewidth = 1.2, alpha = 0.2) +
+  scale_color_manual(values = horizon_colors, name = "Horizon") +
+  scale_fill_manual(values = horizon_colors, name = "Horizon") +
+  labs(x = expression("log"[10]*"(oxalate-extractable Fe + 1) [mg kg"^-1*"]"),
+       y = expression("log"[10]*"(estimated SOC + 1) [g kg"^-1*"]")) +
+  ggtitle("a")+
+  theme_classic(base_size = 13) +
+  theme(plot.title = element_text(face = "bold", size = 14),
+        plot.subtitle = element_text(color = "gray40", size = 11),
+        axis.title = element_text(face = "bold"))
+
+agg_png("Desktop/R plots/Fig3a_Fe_SOC_horizon_curves.png",
+        width = 8, height = 6, units = "in", res = 300)
+print(p3a)
+dev.off()
+
+#Figure 3b: AlOx-SOC
+p3b <- ggplot(model_df_2, aes(x = log_alOx, y = log_estOC)) +
+  geom_point(aes(color = horizon_group), alpha = 0.25, size = 0.8) +
+  geom_smooth(aes(color = horizon_group, fill = horizon_group),
+              method = "lm", se = TRUE, linewidth = 1.2, alpha = 0.2) +
+  scale_color_manual(values = horizon_colors, name = "Horizon") +
+  scale_fill_manual(values = horizon_colors, name = "Horizon") +
+  labs(x = expression("log"[10]*"(oxalate-extractable Al + 1) [mg kg"^-1*"]"),
+       y = expression("log"[10]*"(estimated SOC + 1) [g kg"^-1*"]")) +
+  ggtitle("b")+
+  theme_classic(base_size = 13) +
+  theme(plot.title = element_text(face = "bold", size = 14),
+        plot.subtitle = element_text(color = "gray40", size = 11),
+        axis.title = element_text(face = "bold"))
+
+agg_png("Desktop/R plots/Fig3b_Al_SOC_horizon_curves.png",
+        width = 8, height = 6, units = "in", res = 300)
+print(p3b)
+dev.off()
+
+#merge
+fig3 <- plot_grid(p3a, p3b,
+                  ncol = 2, nrow = 1,
+                  label_size = 14, label_fontface = "bold",
+                  align = "hv")
+
+agg_png("Desktop/R plots/Fig3_merged.png",
+        width = 12, height = 5, units = "in", res = 300)
+print(fig3)
+dev.off()
+
+
+# 9.Figure 4: SOC with MnKCl and MnOx at horizon level
+# Figure 4a: MnKCl-SOC
+p4a <- ggplot(model_df_2, aes(x = log_mnKcl, y = log_estOC)) +
+  geom_point(aes(color = horizon_group), alpha = 0.25, size = 0.8) +
+  geom_smooth(aes(color = horizon_group, fill = horizon_group),
+              method = "lm", se = TRUE, linewidth = 1.2, alpha = 0.2) +
+  scale_color_manual(values = horizon_colors, name = "Horizon") +
+  scale_fill_manual(values = horizon_colors, name = "Horizon") +
+  labs(
+    x = expression("log"[10]*"(exchangeable Mn + 1) [mg kg"^-1*"]"),
+    y = expression("log"[10]*"(estimated SOC + 1) [g kg"^-1*"]")) +
+  ggtitle("a")+
+  theme_classic(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(color = "gray40", size = 11),
+    axis.title = element_text(face = "bold"),
+    legend.position = "right",
+    legend.title = element_text(face = "bold"))
+
+agg_png("Desktop/R plots/Fig4a_Mn_SOC_scatter.png",
+        width = 8, height = 6, units = "in", res = 300)
+print(p4a)
+dev.off()
+
+# Figure 4b: MnOx-SOC
+p4b <- ggplot(model_df_2, aes(x = log_mnOx, y = log_estOC)) +
+  geom_point(aes(color = horizon_group), alpha = 0.25, size = 0.8) +
+  geom_smooth(aes(color = horizon_group, fill = horizon_group),
+              method = "lm", se = TRUE, linewidth = 1.2, alpha = 0.2) +
+  scale_color_manual(values = horizon_colors, name = "Horizon") +
+  scale_fill_manual(values = horizon_colors, name = "Horizon") +
+  labs(x = expression("log"[10]*"(oxalate-extractable Mn + 1) [mg kg"^-1*"]"),
+       y = expression("log"[10]*"(estimated SOC + 1) [g kg"^-1*"]")) +
+  ggtitle("b")+
+  theme_classic(base_size = 13)
+
+agg_png("Desktop/R plots/Fig4b_MnOx_SOC_scatter.png", width = 8, height = 6,
+        units = "in", res = 300)
+print(p4b)
+dev.off()
+
+#merge
+fig4 <- plot_grid(p4a, p4b,
+                  ncol = 2, nrow = 1,
+                  label_size = 14, label_fontface = "bold",
+                  align = "hv")
+
+agg_png("Desktop/R plots/Fig4_merged.png",
+        width = 12, height = 5, units = "in", res = 300)
+print(fig4)
+dev.off()
+
+
+# 10.Figure 5: Slope at horizon level, MnKCl and MnOx
+# Figure 5a: MnKCl-SOC slopes
+slope_df <- model_df_2 %>%
+  group_by(horizon_group) %>%
+  summarise(
+    n = n(),
+    fit = list(lm(log_estOC ~ log_mnKcl)),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    slope = map_dbl(fit, ~ coef(.x)[2]),
+    se    = map_dbl(fit, ~ summary(.x)$coefficients[2,2]),
+    df_resid = n - 2,
+    t_val = slope / se,
+    p_val = 2 * pt(-abs(t_val), df = df_resid),
+    lower = slope - 1.96 * se,
+    upper = slope + 1.96 * se
+  ) %>%
+  select(-fit) %>%
+  mutate(
+    horizon = factor(horizon_group, levels = c("O","A","E","B","C")),
+    sig = case_when(
+      p_val < 0.001 ~ "***",
+      p_val < 0.01  ~ "**",
+      p_val < 0.05  ~ "*",
+      TRUE          ~ "ns"
+    ),
+    horizon_label = paste0(horizon, " (n = ", n, ")"),
+    horizon_label = factor(
+      horizon_label,
+      levels = paste0(c("C","B","E","A","O"), " (n = ",
+                      n[match(c("C","B","E","A","O"), horizon)], ")"))
+  )
+
+p5a <- ggplot(slope_df, aes(x = slope, y = horizon_label, color = horizon)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "gray60", linewidth = 0.4) +
+  geom_errorbar(aes(xmin = lower, xmax = upper),
+                orientation = "y", width = 0.15, linewidth = 0.8) +
+  geom_point(size = 4.5) +
+  geom_text(aes(x = upper + 0.04, label = sig),
+            color = "black", size = 5, hjust = 0) +
+  scale_color_manual(values = horizon_colors, guide = "none") +
+  scale_x_continuous(breaks = seq(0, 0.6, 0.2), limits = c(-0.05, 0.85),
+                     expand = expansion(mult = c(0.02, 0.02))) +
+  labs(
+    x = expression("Mn-SOC slope ("*Delta*" log"[10]*" OC per "*Delta*" log"[10]*" Mn)"),
+    y = "Soil horizon group") +
+  ggtitle("a")+
+  theme_classic(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(color = "gray40", size = 11, margin = margin(b = 8)),
+    plot.caption = element_text(hjust = 0, size = 11, color = "gray40",
+                                margin = margin(t = 12)),
+    axis.title.x = element_text(face = "bold", margin = margin(t = 8)),
+    axis.text.y = element_text(color = "black", size = 12),
+    axis.line = element_line(linewidth = 0.5),
+    axis.ticks = element_line(linewidth = 0.5),
+    panel.grid.major.x = element_line(color = "gray92", linewidth = 0.3),
+    panel.grid.minor = element_blank())
+
+agg_png("Desktop/R plots/Fig5a_Mn_SOC_slopes_raw.png",
+        width = 8, height = 6, units = "in", res = 300)
+print(p5a)
+dev.off()
+
+# Figure 5b: MnOx-SOC slopes
+slope_df_mnOx <- model_df_2 %>%
+  group_by(horizon_group) %>%
+  summarise(
+    n = n(),
+    fit = list(lm(log_estOC ~ log_mnOx)),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    slope = map_dbl(fit, ~ coef(.x)[2]),
+    se    = map_dbl(fit, ~ summary(.x)$coefficients[2,2]),
+    df_resid = n - 2,
+    t_val = slope / se,
+    p_val = 2 * pt(-abs(t_val), df = df_resid),
+    lower = slope - 1.96 * se,
+    upper = slope + 1.96 * se
+  ) %>%
+  select(-fit) %>%
+  mutate(
+    horizon = factor(horizon_group, levels = c("O","A","E","B","C")),
+    sig = case_when(
+      p_val < 0.001 ~ "***",
+      p_val < 0.01  ~ "**",
+      p_val < 0.05  ~ "*",
+      TRUE          ~ "ns"
+    ),
+    horizon_label = paste0(horizon, " (n = ", n, ")"),
+    horizon_label = factor(
+      horizon_label,
+      levels = paste0(c("C","B","E","A","O"), " (n = ",
+                      n[match(c("C","B","E","A","O"), horizon)], ")"))
+  )
+
+p5b <- ggplot(slope_df_mnOx, aes(x = slope, y = horizon_label, color = horizon)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "gray60", linewidth = 0.4) +
+  geom_errorbar(aes(xmin = lower, xmax = upper),
+                orientation = "y", width = 0.15, linewidth = 0.8) +
+  geom_point(size = 4.5) +
+  geom_text(aes(x = upper + 0.04, label = sig),
+            color = "black", size = 5, hjust = 0) +
+  scale_color_manual(values = horizon_colors, guide = "none") +
+  scale_x_continuous(breaks = seq(0, 0.6, 0.2), limits = c(-0.1, 0.85),
+                     expand = expansion(mult = c(0.02, 0.02))) +
+  labs(
+    x = expression("Mn-SOC slope ("*Delta*" log"[10]*" OC per "*Delta*" log"[10]*" Mn)"),
+    y = "Soil horizon group") +
+  theme_classic(base_size = 13) +
+  ggtitle("b")+
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(color = "gray40", size = 11, margin = margin(b = 8)),
+    plot.caption = element_text(hjust = 0, size = 11, color = "gray40",
+                                margin = margin(t = 12)),
+    axis.title.x = element_text(face = "bold", margin = margin(t = 8)),
+    axis.text.y = element_text(color = "black", size = 12),
+    axis.line = element_line(linewidth = 0.5),
+    axis.ticks = element_line(linewidth = 0.5),
+    panel.grid.major.x = element_line(color = "gray92", linewidth = 0.3),
+    panel.grid.minor = element_blank())
+
+agg_png("Desktop/R plots/Fig5b_MnOx_horizon_slopes.png",
+        width = 8, height = 6, units = "in", res = 300)
+print(p5b)
+dev.off()
+
+#merge
+fig5 <- plot_grid(p5a, p5b,
+                  ncol = 2, nrow = 1,
+                  label_size = 14, label_fontface = "bold",
+                  align = "hv")
+
+agg_png("Desktop/R plots/Fig5_merged.png",
+        width = 12, height = 5, units = "in", res = 300)
+print(fig5)
+dev.off()
+
+
+# 11.Figure 6: Mn quartiles and SOC at horizon level
+model_df_2b <- model_df_2 %>%
+  group_by(horizon_group) %>%
+  mutate(mn_quartile = ntile(log_mnKcl, 4)) %>%
+  ungroup() %>%
+  mutate(mn_quartile = factor(mn_quartile, levels = 1:4,
+                              labels = c("Q1","Q2","Q3","Q4")))
+
+p6_violin <- ggplot(model_df_2b, aes(x = mn_quartile, y = log_estOC)) +
+  geom_violin(aes(fill = horizon_group), alpha = 0.7, color = NA,
+              trim = FALSE, scale = "width", width = 0.9) +
+  geom_boxplot(width = 0.15, fill = "white",
+               outlier.size = 0.4, outlier.alpha = 0.4, linewidth = 0.3) +
+  scale_fill_manual(values = horizon_colors, name = "Horizon") +
+  scale_y_continuous(labels = scales::label_number(accuracy = 0.1)) +
+  facet_wrap(~ horizon_group, ncol = 3, scales = "free_y") +
+  labs(
+    x = "Mn quartile",
+    y = expression("log"[10]*"(estimated SOC + 1) [g kg"^-1*"]")) +
+  theme_classic(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(color = "gray40", size = 11),
+    axis.title = element_text(face = "bold"),
+    strip.background = element_rect(fill = "gray95", color = NA),
+    strip.text = element_text(face = "bold"),
+    legend.position = "none")
+
+agg_png("Desktop/R plots/Fig6_SOC_by_Mn_quartile_violin.png",
+        width = 10, height = 6, units = "in", res = 300)
+print(p6_violin)
+dev.off()
+
+
+# 12.Figure 7: Site level MnKCl-SOC
+site_cors_10_plot <- site_cors_10 %>%
+  mutate(horizon_group = factor(horizon_group,
+                                levels = c("O","A","E","B","C")))
+
+p7 <- site_cors_10_plot %>%
+  ggplot(aes(x = r_OC_MnKcl, y = reorder(siteID, r_OC_MnKcl))) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "gray50", linewidth = 0.4) +
+  geom_point(aes(color = horizon_group, size = n)) +
+  scale_color_manual(values = horizon_colors, name = "Horizon") +
+  scale_size_continuous(range = c(1.5, 5), name = "n samples") +
+  facet_wrap(~ horizon_group, ncol = 3, scales = "free_y") +
+  labs(
+    x = "Site-level correlation (SOC vs. exchangeable Mn)",
+    y = "NEON site") +
+  theme_classic(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    plot.caption = element_text(hjust = 0, size = 9, color = "gray40"),
+    axis.title = element_text(face = "bold"),
+    axis.text.y = element_text(size = 7),
+    strip.background = element_rect(fill = "gray95", color = NA),
+    strip.text = element_text(face = "bold"),
+    legend.position = "right")
+
+agg_png("Desktop/R plots/Fig7_site_level_Mn_SOC.png",
+        width = 12, height = 7, units = "in", res = 300)
+print(p7)
+dev.off()
+
+
+# 13.Figure 8: Mean clay content
+site_explore_plot <- site_explore %>%
+  mutate(horizon_group = factor(horizon_group,
+                                levels = c("O","A","E","B","C")))
+
+fit_clay <- lm(r_OC_MnKcl ~ mean_clay, data = site_explore_plot)
+coefs_clay <- coef(fit_clay)
+r_clay <- cor(site_explore_plot$mean_clay, site_explore_plot$r_OC_MnKcl,
+              use = "complete.obs")
+eq_clay <- sprintf("y = %.4fx + %.3f, r = %.2f",
+                   coefs_clay[2], coefs_clay[1], r_clay)
+
+p8 <- ggplot(site_explore_plot, aes(x = mean_clay, y = r_OC_MnKcl)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
+  geom_errorbar(aes(xmin = mean_clay - sd_clay,
+                    xmax = mean_clay + sd_clay,
+                    color = horizon_group),
+                orientation = "y", width = 0.05, linewidth = 0.8, alpha = 0.6) +
+  geom_point(aes(size = n, fill = horizon_group),
+             shape = 21, color = "white", stroke = 0.6, alpha = 0.9) +
+  geom_smooth(aes(group = 1), method = "lm", se = TRUE,
+              color = "black", fill = "gray60", linewidth = 1.2, alpha = 0.2) +
+  annotate("text", x = Inf, y = Inf, label = eq_clay,
+           hjust = 1.1, vjust = 1.5, size = 4) +
+  scale_color_manual(values = horizon_colors, name = "Horizon", guide = "none") +
+  scale_fill_manual(values = horizon_colors, name = "Horizon") +
+  scale_size_continuous(range = c(2, 6), name = "n samples",
+                        guide = guide_legend(
+                          override.aes = list(fill = "gray50", color = "black",
+                                              shape = 21, stroke = 0.6))) +
+  labs(
+    x = "Mean clay content (%)",
+    y = "Site-level correlation (SOC vs. exchangeable Mn)") +
+  theme_classic(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(color = "gray40", size = 11, margin = margin(b = 8)),
+    plot.caption = element_text(hjust = 0, size = 10, color = "gray40",
+                                margin = margin(t = 12)),
+    axis.title = element_text(face = "bold"))
+
+agg_png("Desktop/R plots/Fig8_clay_vs_site_correlation.png",
+        width = 9, height = 7, units = "in", res = 300)
+print(p8)
+dev.off()
+
+
+# 14.export data
+dir.create("Desktop/R plots", showWarnings = FALSE)
+
+final_main <- sub_complete %>%
+  select(siteID, plotID, horizonID, horizonName, horizon_group,
+         estimatedOC, mnKcl, mnOxalate, feOxalate, alOxalate,
+         phH2o, clayTotal) %>%
+  mutate(feOxalate_mgkg = feOxalate * 10000,
+         alOxalate_mgkg = alOxalate * 10000)
+
+final_horizon <- model_df_2 %>%
+  select(siteID, plotID, horizonID, horizonName, horizon_group,
+         estimatedOC, mnKcl, mnOxalate, feOxalate, alOxalate, phH2o) %>%
+  mutate(feOxalate_mgkg = feOxalate * 10000,
+         alOxalate_mgkg = alOxalate * 10000)
+
+final_site <- site_explore
+
+write.csv(final_main,    "Desktop/R plots/final_dataset_main_n1723.csv",    row.names = FALSE)
+write.csv(final_horizon, "Desktop/R plots/final_dataset_horizon_n1639.csv", row.names = FALSE)
+write.csv(final_site,    "Desktop/R plots/final_dataset_site_level.csv",    row.names = FALSE)
